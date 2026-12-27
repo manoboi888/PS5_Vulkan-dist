@@ -13,6 +13,12 @@ VULKAN_REPO="${PS5_VULKAN_REPO:-https://github.com/mihawk-99/PS5_Vulkan.git}"
 MESA_REPO="${PS5_MESA_REPO:-https://github.com/mihawk-99/PS5_Mesa.git}"
 SDK_REPO="${PS5_SDK_REPO:-https://github.com/mihawk-99/PS5_PayloadSDK.git}"
 VULKAN_REF="${PS5_VULKAN_REF:-main}"
+# Optional explicit revisions (full or abbreviated hash, or ref). When set they
+# override PS5_Vulkan's own pinned Mesa/SDK revisions; when unset each repo
+# defaults to its latest main (Vulkan) / PS5_Vulkan's pin (Mesa, SDK).
+VULKAN_INPUT="${PS5_VULKAN_REV:-}"
+MESA_INPUT="${PS5_MESA_REV:-}"
+SDK_INPUT="${PS5_SDK_REV:-}"
 
 mkdir -p "$WORK_DIR" "$DIST_DIR"
 
@@ -27,32 +33,69 @@ clone_or_update() {
 
 echo "==> Fetching upstream repositories..."
 clone_or_update "$VULKAN_REPO" "$WORK_DIR/PS5_Vulkan"
-git -C "$WORK_DIR/PS5_Vulkan" checkout --detach "origin/$VULKAN_REF" 2>/dev/null || \
-    git -C "$WORK_DIR/PS5_Vulkan" checkout --detach "$VULKAN_REF"
+if [[ -n "$VULKAN_INPUT" ]]; then
+    git -C "$WORK_DIR/PS5_Vulkan" checkout --detach "$VULKAN_INPUT"
+else
+    git -C "$WORK_DIR/PS5_Vulkan" checkout --detach "origin/$VULKAN_REF" 2>/dev/null || \
+        git -C "$WORK_DIR/PS5_Vulkan" checkout --detach "$VULKAN_REF"
+fi
 VULKAN_REV=$(git -C "$WORK_DIR/PS5_Vulkan" rev-parse HEAD)
 
-MESA_REV=$(grep -E '^mesa_revision=' "$WORK_DIR/PS5_Vulkan/tools/build-radv.sh" | sed -E 's/.*:-([0-9a-f]+)\}.*/\1/')
-SDK_REV=$(grep -E '^sdk_revision=' "$WORK_DIR/PS5_Vulkan/tools/setup-native-dependencies.sh" | cut -d= -f2)
-[[ $MESA_REV =~ ^[0-9a-f]{40}$ ]] || { echo "Failed to parse mesa_revision: $MESA_REV" >&2; exit 2; }
-[[ $SDK_REV =~ ^[0-9a-f]{40}$ ]] || { echo "Failed to parse sdk_revision: $SDK_REV" >&2; exit 2; }
+PINNED_MESA_REV=$(grep -E '^mesa_revision=' "$WORK_DIR/PS5_Vulkan/tools/build-radv.sh" | sed -E 's/.*:-([0-9a-f]+)\}.*/\1/')
+PINNED_SDK_REV=$(grep -E '^sdk_revision=' "$WORK_DIR/PS5_Vulkan/tools/setup-native-dependencies.sh" | cut -d= -f2)
+[[ $PINNED_MESA_REV =~ ^[0-9a-f]{40}$ ]] || { echo "Failed to parse mesa_revision: $PINNED_MESA_REV" >&2; exit 2; }
+[[ $PINNED_SDK_REV =~ ^[0-9a-f]{40}$ ]] || { echo "Failed to parse sdk_revision: $PINNED_SDK_REV" >&2; exit 2; }
 
-echo "==> Upstream pins: PS5_Vulkan=${VULKAN_REV:0:12} PS5_Mesa=${MESA_REV:0:12} PS5_PayloadSDK=${SDK_REV:0:12}"
+# Resolve an explicit input (hash or ref) to a full sha inside its clone;
+# empty input falls back to the default supplied as $3.
+resolve_in_clone() {
+    local dest=$1 input=$2 fallback=$3 rev
+    if [[ -z "$input" ]]; then
+        printf '%s\n' "$fallback"
+        return 0
+    fi
+    if ! git -C "$dest" cat-file -e "${input}^{commit}" 2>/dev/null; then
+        git -C "$dest" fetch --depth 1 origin "$input" >/dev/null 2>&1 || \
+            git -C "$dest" fetch --depth 1 origin "$input" || return 1
+    fi
+    rev=$(git -C "$dest" rev-parse "${input}^{commit}")
+    [[ $rev =~ ^[0-9a-f]{40}$ ]] || return 1
+    printf '%s\n' "$rev"
+}
 
 clone_or_update "$MESA_REPO" "$WORK_DIR/PS5_Mesa"
-if ! git -C "$WORK_DIR/PS5_Mesa" cat-file -e "${MESA_REV}^{commit}" 2>/dev/null; then
-    git -C "$WORK_DIR/PS5_Mesa" fetch --depth 1 origin "$MESA_REV"
-fi
-
 clone_or_update "$SDK_REPO" "$WORK_DIR/PS5_PayloadSDK"
-if ! git -C "$WORK_DIR/PS5_PayloadSDK" cat-file -e "${SDK_REV}^{commit}" 2>/dev/null; then
-    git -C "$WORK_DIR/PS5_PayloadSDK" fetch --depth 1 origin "$SDK_REV"
+
+MESA_REV=$(resolve_in_clone "$WORK_DIR/PS5_Mesa" "$MESA_INPUT" "$PINNED_MESA_REV") || \
+    { echo "Failed to resolve PS5_Mesa revision: $MESA_INPUT" >&2; exit 2; }
+SDK_REV=$(resolve_in_clone "$WORK_DIR/PS5_PayloadSDK" "$SDK_INPUT" "$PINNED_SDK_REV") || \
+    { echo "Failed to resolve PS5_PayloadSDK revision: $SDK_INPUT" >&2; exit 2; }
+# MESA_INPUT/SDK_INPUT may name commits not on the fetched branches yet; ensure
+# the resolved commits are present before the upstream scripts archive them.
+for spec in "$WORK_DIR/PS5_Mesa:$MESA_REV" "$WORK_DIR/PS5_PayloadSDK:$SDK_REV"; do
+    dest=${spec%%:*}; rev=${spec#*:}
+    git -C "$dest" cat-file -e "${rev}^{commit}" 2>/dev/null || \
+        git -C "$dest" fetch --depth 1 origin "$rev" || \
+        { echo "Commit $rev not found in $dest" >&2; exit 2; }
+done
+
+echo "==> Upstream revisions: PS5_Vulkan=${VULKAN_REV:0:12} PS5_Mesa=${MESA_REV:0:12} PS5_PayloadSDK=${SDK_REV:0:12}"
+if [[ "$MESA_REV" != "$PINNED_MESA_REV" || "$SDK_REV" != "$PINNED_SDK_REV" ]]; then
+    echo "   (overriding PS5_Vulkan pins: Mesa $PINNED_MESA_REV, SDK $PINNED_SDK_REV)"
 fi
 
 echo "==> Setting up PS5_PayloadSDK & native dependencies..."
-bash "$WORK_DIR/PS5_Vulkan/tools/setup-native-dependencies.sh"
+# Mesa honors PS5_MESA_REVISION; the SDK revision is hardcoded upstream, so
+# patch the throwaway worktree copy when an explicit SDK revision is requested.
+if [[ "$SDK_REV" != "$PINNED_SDK_REV" ]]; then
+    sed -i -E "s/^sdk_revision=.*/sdk_revision=${SDK_REV}/" \
+        "$WORK_DIR/PS5_Vulkan/tools/setup-native-dependencies.sh"
+    grep -E '^sdk_revision=' "$WORK_DIR/PS5_Vulkan/tools/setup-native-dependencies.sh"
+fi
+PS5_MESA_REVISION="$MESA_REV" bash "$WORK_DIR/PS5_Vulkan/tools/setup-native-dependencies.sh"
 
 echo "==> Building RADV (release)..."
-bash "$WORK_DIR/PS5_Vulkan/tools/build-radv.sh" release
+PS5_MESA_REVISION="$MESA_REV" bash "$WORK_DIR/PS5_Vulkan/tools/build-radv.sh" release
 
 RADV_INSTALL="$WORK_DIR/PS5_Vulkan/.deps/native/radv-release"
 SDK_DIR="$WORK_DIR/PS5_Vulkan/.deps/native/ps5-payload-sdk"
