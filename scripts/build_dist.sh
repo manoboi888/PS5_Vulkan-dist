@@ -25,7 +25,20 @@ mkdir -p "$WORK_DIR" "$DIST_DIR"
 clone_or_update() {
     local url=$1 dest=$2
     if [[ ! -d "$dest/.git" ]]; then
-        git clone --filter=blob:none "$url" "$dest"
+        # A restored cache may have left a non-git skeleton at $dest (e.g.
+        # work/PS5_Vulkan/.deps from the native-deps cache). Preserve any
+        # .deps tree, clone fresh, then put it back.
+        if [[ -d "$dest" && -n "$(ls -A "$dest" 2>/dev/null)" ]]; then
+            local stash="${dest}.preclone.$$"
+            mv "$dest" "$stash"
+            git clone --filter=blob:none "$url" "$dest"
+            if [[ -d "$stash/.deps" && ! -e "$dest/.deps" ]]; then
+                mv "$stash/.deps" "$dest/.deps"
+            fi
+            rm -rf "$stash"
+        else
+            git clone --filter=blob:none "$url" "$dest"
+        fi
     else
         git -C "$dest" fetch --prune origin
     fi
